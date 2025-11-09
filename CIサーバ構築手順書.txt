@@ -1,0 +1,125 @@
+CIサーバの構築手順を、AlmaLinux 9.6上でGitea＋Gitea Actions＋Dockerを導入する流れでまとめます。
+
+---
+
+## ✅ CIサーバ構築手順（AlmaLinux 9.6）
+
+### **1. AlmaLinuxの初期設定**
+```bash
+# パッケージ更新
+sudo dnf update -y
+
+# 必要なツールインストール
+sudo dnf install -y git curl wget vim
+```
+
+---
+
+### **2. Dockerのインストール**
+```bash
+# Dockerリポジトリ追加
+sudo dnf config-manager --add-repo=https://download.docker.com/linux/centos/docker-ce.repo
+
+# Dockerインストール
+sudo dnf install -y docker-ce docker-ce-cli containerd.io
+
+# Docker起動と自動起動設定
+sudo systemctl enable --now docker
+```
+
+---
+
+### **3. Giteaのインストール**
+#### **(1) Gitea用ユーザー作成**
+```bash
+sudo adduser --system --shell /bin/bash --comment 'Gitea user' --home /var/lib/gitea --group gitea
+```
+
+#### **(2) ディレクトリ作成**
+```bash
+sudo mkdir -p /var/lib/gitea/{custom,data,log}
+sudo chown -R gitea:gitea /var/lib/gitea
+sudo chmod -R 750 /var/lib/gitea
+```
+
+#### **(3) Giteaバイナリダウンロード**
+```bash
+wget -O /usr/local/bin/gitea https://dl.gitea.io/gitea/1.21.0/gitea-1.21.0-linux-amd64
+chmod +x /usr/local/bin/gitea
+```
+
+#### **(4) systemdサービス設定**
+```bash
+sudo tee /etc/systemd/system/gitea.service << 'EOF'
+[Unit]
+Description=Gitea
+After=syslog.target
+After=network.target
+
+[Service]
+RestartSec=2s
+Type=simple
+User=gitea
+Group=gitea
+ExecStart=/usr/local/bin/gitea web --config /etc/gitea/app.ini
+Restart=always
+Environment=USER=gitea HOME=/var/lib/gitea GITEA_WORK_DIR=/var/lib/gitea
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl enable --now gitea
+```
+
+---
+
+### **4. Gitea Actionsの有効化**
+- Giteaの`app.ini`に以下を追加：
+```
+[actions]
+ENABLED = true
+```
+- Gitea再起動：
+```bash
+sudo systemctl restart gitea
+```
+
+---
+
+### **5. Gitea Actions Runnerの設定**
+```bash
+# Runner用ディレクトリ作成
+mkdir -p /opt/actions-runner && cd /opt/actions-runner
+
+# Runnerダウンロード（例：Linux版）
+curl -L https://github.com/actions/runner/releases/download/v2.308.0/actions-runner-linux-x64-2.308.0.tar.gz | tar xz
+
+# Runner登録（GiteaのUIでトークン発行後）
+./config.sh --url http://<GITEA_SERVER>:3000/<OWNER>/<REPO> --token <TOKEN>
+
+# Runner起動
+./run.sh
+```
+
+---
+
+### **6. ファイアウォール設定**
+```bash
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --permanent --add-service=https
+sudo firewall-cmd --reload
+```
+
+---
+
+### **7. 動作確認**
+- ブラウザで `http://<CI_SERVER_IP>:3000` にアクセスし、Giteaの初期設定を実施。
+- Actionsが有効になっていることを確認。
+
+---
+
+次に進める内容：
+- **CDサーバ構築手順（Flask＋Gunicorn＋nginx）**
+- **Gitea Actionsのworkflowファイル例**
+- **rsync＋SSHによるデプロイスクリプト**

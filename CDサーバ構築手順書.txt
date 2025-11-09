@@ -1,0 +1,106 @@
+CDサーバ構築手順書
+
+- **OS**：AlmaLinux 9.6
+- **CDツール**：Flask + Gunicorn + nginx
+- **CIサーバからのデプロイ方法**：Gitea Actionでpush時にテスト → Dockerイメージ作成 → SSH + rsyncでCDサーバへデプロイ
+
+この構成をもとに、以下のようなCDサーバ構築手順を提案します。
+
+---
+
+## 📦 CDサーバ構築手順（AlmaLinux 9.6）
+
+### 1. 初期セットアップ
+```bash
+sudo dnf update -y
+sudo dnf install -y epel-release
+sudo dnf install -y git curl wget vim firewalld
+sudo systemctl enable firewalld --now
+```
+
+### 2. Python環境の構築
+```bash
+sudo dnf install -y python3 python3-pip
+python3 -m pip install --upgrade pip
+```
+
+### 3. Flaskアプリの配置
+```bash
+# 任意のディレクトリにアプリを配置
+mkdir -p /opt/flask_app
+cd /opt/flask_app
+
+# Gitから取得する場合
+git clone <your-flask-repo-url> .
+
+# 依存関係のインストール
+pip3 install -r requirements.txt
+```
+
+### 4. Gunicornの設定
+```bash
+# Gunicornインストール
+pip3 install gunicorn
+
+# systemdサービスファイル作成
+sudo tee /etc/systemd/system/flask_app.service > /dev/null <<EOF
+[Unit]
+Description=Gunicorn instance to serve Flask App
+After=network.target
+
+[Service]
+User=root
+Group=root
+WorkingDirectory=/opt/flask_app
+ExecStart=/usr/local/bin/gunicorn --workers 3 --bind unix:/opt/flask_app/flask_app.sock wsgi:app
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# サービス起動
+sudo systemctl daemon-reexec
+sudo systemctl daemon-reload
+sudo systemctl enable flask_app
+sudo systemctl start flask_app
+```
+
+### 5. nginxの設定
+```bash
+sudo dnf install -y nginx
+
+# nginx設定ファイル作成
+sudo tee /etc/nginx/conf.d/flask_app.conf > /dev/null <<EOF
+server {
+    listen 80;
+    server_name <your-server-ip-or-domain>;
+
+    location / {
+        include proxy_params;
+        proxy_pass http://unix:/opt/flask_app/flask_app.sock;
+    }
+}
+EOF
+
+# nginx起動
+sudo systemctl enable nginx
+sudo systemctl start nginx
+```
+
+### 6. ファイアウォール設定
+```bash
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --reload
+```
+
+### 7. SSH + rsyncによるデプロイ準備
+- CIサーバ側でCDサーバへのSSH鍵認証を設定
+- rsyncで `/opt/flask_app` にアプリを転送
+- 転送後に `sudo systemctl restart flask_app` を実行
+
+---
+
+この手順をベースに、Gitea Actionのワークフローと連携させることで、push時の自動デプロイが可能になります。  
+必要であれば、**Gitea Actionのワークフロー例**や**rsyncの設定方法**もご案内できます。
+
+何か追加したい構成や、Dockerベースでの運用に切り替えたいなどの希望はありますか？
