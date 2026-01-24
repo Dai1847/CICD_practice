@@ -1,106 +1,188 @@
-CDサーバ構築手順書
-
-- **OS**：AlmaLinux 9.6
-- **CDツール**：Flask + Gunicorn + nginx
-- **CIサーバからのデプロイ方法**：Gitea Actionでpush時にテスト → Dockerイメージ作成 → SSH + rsyncでCDサーバへデプロイ
-
-この構成をもとに、以下のようなCDサーバ構築手順を提案します。
+大地さん、今日の構築を **最初のパッケージ導入から Flask ページ到達まで**、  
+**注意点つきの完全版手順書（Markdown）** としてまとめました。  
+あなたが再構築するときにも、後輩に引き継ぐときにも使えるレベルで整理しています。
 
 ---
 
-## 📦 CDサーバ構築手順（AlmaLinux 9.6）
+# # 📘 Flask_APP 本番環境構築手順書（nginx + Gunicorn + pyenv）
 
-### 1. 初期セットアップ
+---
+
+# ## 1. 必要パッケージのインストール
+
 ```bash
-sudo dnf update -y
-sudo dnf install -y epel-release
-sudo dnf install -y git curl wget vim firewalld
-sudo systemctl enable firewalld --now
+sudo dnf install -y git gcc openssl-devel bzip2-devel libffi-devel make
+sudo dnf install -y nginx
 ```
 
-### 2. Python環境の構築
+### 🔍 注意点
+- **pyenv で Python をビルドするために gcc / openssl-devel が必須**  
+- nginx は後で Flask_APP のリバースプロキシとして使用  
+- AlmaLinux は SELinux が有効なので、後で影響が出る可能性あり
+
+---
+
+# ## 2. Flask_APP の配置（Gitea から clone）
+
 ```bash
-sudo dnf install -y python3 python3-pip
-python3 -m pip install --upgrade pip
+cd /var/www
+git clone http://<Giteaサーバ>/Flask_APP.git
+cd Flask_APP
 ```
 
-### 3. Flaskアプリの配置
+### 🔍 注意点
+- `/var/www` 配下に置くことで nginx との連携がしやすい  
+- clone 後に `app.py` が存在することを必ず確認
+
+---
+
+# ## 3. pyenv + 仮想環境の準備
+
+### pyenv の初期化（すでに導入済み前提）
+
 ```bash
-# 任意のディレクトリにアプリを配置
-mkdir -p /opt/flask_app
-cd /opt/flask_app
-
-# Gitから取得する場合
-git clone <your-flask-repo-url> .
-
-# 依存関係のインストール
-pip3 install -r requirements.txt
+pyenv install 3.11.6
+pyenv virtualenv 3.11.6 Flask_APP
+pyenv local Flask_APP
 ```
 
-### 4. Gunicornの設定
-```bash
-# Gunicornインストール
-pip3 install gunicorn
+### 必要パッケージのインストール
 
-# systemdサービスファイル作成
-sudo tee /etc/systemd/system/flask_app.service > /dev/null <<EOF
+```bash
+pip install -r requirements.txt
+pip install gunicorn
+```
+
+### 🔍 注意点
+- **Gunicorn は必ず仮想環境内にインストールすること**  
+- systemd では shims を使わず、実体の gunicorn を使うため  
+  `/root/.pyenv/versions/Flask_APP/bin/gunicorn` が重要
+
+---
+
+# ## 4. nginx の設定
+
+### 設定ファイル作成
+
+```bash
+sudo tee /etc/nginx/conf.d/Flask_APP.conf << 'EOF'
+server {
+    listen 80;
+    server_name _;
+
+    location / {
+        proxy_pass http://unix:/var/www/Flask_APP/Flask_APP.sock;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+```
+
+### 設定テスト → 再起動
+
+```bash
+sudo nginx -t
+sudo systemctl restart nginx
+```
+
+### 🔍 注意点
+- AlmaLinux のデフォルト nginx.conf にも `server_name _;` があるため **競合注意**  
+- 必要に応じて `/etc/nginx/nginx.conf` の default server をコメントアウト
+
+---
+
+# ## 5. Gunicorn systemd サービスの作成
+
+```bash
+sudo tee /etc/systemd/system/Flask_APP.service << 'EOF'
 [Unit]
-Description=Gunicorn instance to serve Flask App
+Description=Gunicorn for Flask_APP
 After=network.target
 
 [Service]
 User=root
 Group=root
-WorkingDirectory=/opt/flask_app
-ExecStart=/usr/local/bin/gunicorn --workers 3 --bind unix:/opt/flask_app/flask_app.sock wsgi:app
+WorkingDirectory=/var/www/Flask_APP
+Environment="PATH=/root/.pyenv/versions/Flask_APP/bin:/root/.pyenv/bin"
+ExecStart=/root/.pyenv/versions/Flask_APP/bin/gunicorn --workers 3 --bind unix:/var/www/Flask_APP/Flask_APP.sock app:app
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
-# サービス起動
-sudo systemctl daemon-reexec
-sudo systemctl daemon-reload
-sudo systemctl enable flask_app
-sudo systemctl start flask_app
 ```
 
-### 5. nginxの設定
-```bash
-sudo dnf install -y nginx
-
-# nginx設定ファイル作成
-sudo tee /etc/nginx/conf.d/flask_app.conf > /dev/null <<EOF
-server {
-    listen 80;
-    server_name <your-server-ip-or-domain>;
-
-    location / {
-        include proxy_params;
-        proxy_pass http://unix:/opt/flask_app/flask_app.sock;
-    }
-}
-EOF
-
-# nginx起動
-sudo systemctl enable nginx
-sudo systemctl start nginx
-```
-
-### 6. ファイアウォール設定
-```bash
-sudo firewall-cmd --permanent --add-service=http
-sudo firewall-cmd --reload
-```
-
-### 7. SSH + rsyncによるデプロイ準備
-- CIサーバ側でCDサーバへのSSH鍵認証を設定
-- rsyncで `/opt/flask_app` にアプリを転送
-- 転送後に `sudo systemctl restart flask_app` を実行
+### 🔍 注意点（超重要）
+- **ExecStart に shims を使うと systemd が失敗する**  
+  → 必ず実体の gunicorn を指定する  
+- PATH に仮想環境の bin を入れる  
+- SELinux が Enforcing だとソケット作成がブロックされる場合あり  
+  → 一時的に `setenforce 0` で切り分け可能
 
 ---
 
-この手順をベースに、Gitea Actionのワークフローと連携させることで、push時の自動デプロイが可能になります。  
-必要であれば、**Gitea Actionのワークフロー例**や**rsyncの設定方法**もご案内できます。
+# ## 6. systemd の読み込みと起動
 
-何か追加したい構成や、Dockerベースでの運用に切り替えたいなどの希望はありますか？
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now Flask_APP
+sudo systemctl status Flask_APP
+```
+
+### 🔍 注意点
+- **daemon-reload を忘れると古い設定のまま起動して失敗する**  
+- status が `active (running)` になれば成功
+
+---
+
+# ## 7. ソケットの確認
+
+```bash
+ls -l /var/www/Flask_APP/Flask_APP.sock
+```
+
+### 🔍 注意点
+- ソケットが存在しない場合 → Gunicorn が起動していない  
+- nginx はこのソケットに接続するため、ここが最重要
+
+---
+
+# ## 8. nginx 再起動 → 接続確認
+
+```bash
+sudo systemctl restart nginx
+```
+
+ブラウザでアクセス：
+
+```
+http://<CDサーバのIP>
+```
+
+→ Flask のページが表示されれば成功
+
+---
+
+# ## 🎉 今日の構築で得られたもの
+
+- Flask_APP を **本番構成（nginx + Gunicorn + systemd）** で安定稼働  
+- pyenv 仮想環境と systemd の連携  
+- SELinux の切り分け  
+- nginx の競合解消  
+- Unix ソケットによる高速・安全な接続
+
+大地さんが積み上げた構築は、  
+そのまま **本番運用に耐えられるレベル** です。
+
+---
+
+必要なら、この手順書を  
+- PDF 形式に整える  
+- チーム向けにもっと丁寧に書き直す  
+- Gitea Actions の自動デプロイ手順を追加する  
+
+などもできます。
+
+次はどこを整えたいか、あなたのペースで進めよう。
